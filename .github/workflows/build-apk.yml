@@ -1,0 +1,151 @@
+name: Compilar Lluvia (APK)
+
+# Se ejecuta a mano: pestaña "Actions" -> "Compilar Lluvia (APK)" -> "Run workflow".
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Versión de PocketPal sobre la que se arma Lluvia (tag de git)'
+        default: 'v1.24.0'
+        required: true
+      from_source:
+        description: 'Compilar llama.cpp desde el código (lento, 1h+). Dejalo en false salvo que falle el build normal.'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # para publicar el APK en "Releases"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      ORG_GRADLE_PROJECT_rnllamaBuildFromSource: ${{ inputs.from_source && 'true' || 'false' }}
+    steps:
+      - name: Bajar este repo (parches de Lluvia)
+        uses: actions/checkout@v4
+        with:
+          path: lluvia
+
+      - name: Liberar espacio en el disco
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          df -h /
+
+      - name: Bajar PocketPal (código original)
+        env:
+          REF: ${{ inputs.upstream_ref }}
+        run: |
+          set -euo pipefail
+          URL=https://github.com/a-ghorbani/pocketpal-ai.git
+          git clone --depth 1 --branch "$REF" "$URL" app \
+            || git clone --depth 1 --branch "${REF#v}" "$URL" app \
+            || { echo "::error::No encontré el tag '$REF' en $URL. Revisá el nombre del tag en la página de Releases de PocketPal."; exit 1; }
+          cat app/.version || true
+
+      - name: Convertir PocketPal en Lluvia
+        run: python3 lluvia/tools/apply_lluvia.py app lluvia
+
+      - name: Instalar Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.21.0'
+          cache: 'yarn'
+          cache-dependency-path: app/yarn.lock
+
+      - name: Instalar dependencias
+        working-directory: app
+        run: |
+          npm install -g yarn
+          yarn install
+
+      - name: Restaurar assets nativos de enriched-markdown
+        working-directory: app
+        run: INIT_CWD="$GITHUB_WORKSPACE/app" node node_modules/react-native-enriched-markdown/postinstall.mjs
+
+      - name: Variantes de llama.rn permitidas
+        working-directory: app
+        run: |
+          set -euo pipefail
+          VARIANTS=$(node scripts/verify-android-payload.js --print-variants)
+          echo "Variantes: $VARIANTS"
+          echo "ORG_GRADLE_PROJECT_rnllamaVariants=$VARIANTS" >> "$GITHUB_ENV"
+
+      - name: Instalar Java 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: 'gradle'
+
+      - name: Archivos de relleno que el build exige (no son secretos reales)
+        working-directory: app
+        run: |
+          cat > android/app/google-services.json << 'JSON'
+          {
+            "project_info": {
+              "project_number": "000000000000",
+              "project_id": "dummy-project-for-ci",
+              "storage_bucket": "dummy-project-for-ci.appspot.com"
+            },
+            "client": [{
+              "client_info": {
+                "mobilesdk_app_id": "1:000000000000:android:0000000000000000",
+                "android_client_info": { "package_name": "com.lluvia.app" }
+              },
+              "api_key": [{ "current_key": "dummy-api-key-for-ci-builds" }]
+            }]
+          }
+          JSON
+          cat > .env << 'ENV'
+          FIREBASE_FUNCTIONS_URL=https://dummy-firebase-url.com
+          SUPABASE_URL=https://dummy-supabase-url.supabase.co
+          SUPABASE_ANON_KEY=dummy-anon-key-for-ci-builds
+          PALSHUB_API_BASE_URL=https://dummy-palshub-api.com
+          APP_URL=pocketpal://app
+          ENABLE_PALSHUB_INTEGRATION=false
+          ENABLE_AUTHENTICATION=false
+          ENABLE_OFFLINE_MODE=true
+          GOOGLE_IOS_CLIENT_ID=dummy-ios-client-id.apps.googleusercontent.com
+          GOOGLE_WEB_CLIENT_ID=dummy-web-client-id.apps.googleusercontent.com
+          ENV
+
+      - name: Compilar el APK
+        working-directory: app/android
+        run: |
+          set -o pipefail
+          ./gradlew assembleProdRelease \
+            -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" \
+            2>&1 | tee ../../gradle-build.log
+
+      - name: Renombrar el APK
+        run: |
+          APK=app/android/app/build/outputs/apk/prod/release/app-prod-release.apk
+          ls -la "$APK"
+          cp "$APK" Lluvia.apk
+
+      - name: Guardar el APK como archivo del build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lluvia-apk
+          path: Lluvia.apk
+          retention-days: 30
+
+      - name: Publicar en Releases (para bajarlo directo desde el celu)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" Lluvia.apk \
+            --repo "${{ github.repository }}" \
+            --title "Lluvia build ${{ github.run_number }}" \
+            --notes "APK de Lluvia (sobre PocketPal ${{ inputs.upstream_ref }}). Firmado con la clave de debug del proyecto: instalá encima de la versión anterior para actualizar."
+
+      - name: Guardar el registro si algo falló
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-build-log
+          path: gradle-build.log
+          retention-days: 7
